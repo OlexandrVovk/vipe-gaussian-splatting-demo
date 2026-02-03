@@ -4,12 +4,14 @@
 
 This is my solution for the CV Engineer test assignment. The goal was to take a set of raw images, run them through NVIDIA's [VIPE](https://github.com/nv-tlabs/vipe) pipeline to recover camera poses and depth, then train a [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting) model and render a fly-through video of the reconstructed scene.
 
-Everything runs on a single RunPod GPU instance. This guide walks through every step I took so you can reproduce the results from scratch.
+Everything runs on a single RunPod GPU instance (NVIDIA A40, 48 GB VRAM). This guide walks through every step I took so you can reproduce the results from scratch.
 
 ### Pipeline
 
 ```
-Raw frames (dataset)
+Raw frames (126 DJI drone photos)
+    │
+    ▼  downscale 4000x3000 → 2000x1500
     │
     ▼
    VIPE ──────────► camera poses, intrinsics, dense depth maps
@@ -26,7 +28,7 @@ Raw frames (dataset)
 
 ### Input
 
-- **Dataset**: [Google Drive folder](https://drive.google.com/drive/folders/1wPpU0irWLunZCCKR5TSk_bhofioQQ8eV?usp=sharing) — a set of photos extracted from a video
+- **Dataset**: [Google Drive folder](https://drive.google.com/drive/folders/1wPpU0irWLunZCCKR5TSk_bhofioQQ8eV?usp=sharing) — 126 DJI drone photos (4000x3000, ~8 MB each)
 
 ### Tools Used
 
@@ -34,7 +36,7 @@ Raw frames (dataset)
 |------|---------|
 | [VIPE](https://github.com/nv-tlabs/vipe) | Camera pose estimation, intrinsic calibration, dense depth prediction |
 | [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting) | Novel view synthesis via Gaussian primitives |
-| [RunPod](https://runpod.io) | Cloud GPU compute |
+| [RunPod](https://runpod.io) | Cloud GPU compute (A40 48 GB) |
 
 ---
 
@@ -45,8 +47,8 @@ I used RunPod to get a Linux machine with an NVIDIA GPU. Here is exactly how to 
 ### 1.1 Create a Pod
 
 1. Sign in at [runpod.io](https://runpod.io), go to **Pods** → **+ Deploy**
-2. Pick a GPU — I used an **NVIDIA A100 40 GB**. An RTX 4090 (24 GB) should also work but might need smaller batch sizes. VIPE loads multiple deep learning models (depth estimation, SLAM, calibration) simultaneously, so VRAM matters.
-3. Select the **RunPod Pytorch 2.4.0** template — it ships with CUDA drivers, Python, and conda already installed
+2. Pick a GPU — I used an **NVIDIA A40 (48 GB)**. An A100 or RTX 4090 would also work. VIPE loads multiple deep learning models (depth estimation, SLAM, calibration) simultaneously, so 24+ GB VRAM is recommended.
+3. Select the **RunPod Pytorch 2.4.0** template — it ships with CUDA drivers and Python pre-installed
 4. Set **container disk** to at least **50 GB** and **volume disk** to at least **50 GB** (mounted at `/workspace`). The VIPE model weights alone are several GB, plus the dataset and training outputs.
 5. Deploy, then open a terminal via **Connect** → **Start Web Terminal**
 
@@ -78,7 +80,11 @@ source ~/.bashrc
 
 Verify: `conda --version` should print the version.
 
-> I install to `/workspace/miniconda` rather than the default `~/miniconda3` so it persists on the RunPod volume across pod restarts.
+> I install to `/workspace/miniconda` rather than the default `~/miniconda3` so it persists on the RunPod volume across pod restarts. After a pod restart, re-activate with:
+> ```bash
+> eval "$(/workspace/miniconda/bin/conda shell.bash hook)"
+> conda activate vipe
+> ```
 
 ### 1.4 Create the Conda Environment
 
@@ -122,8 +128,18 @@ You should see the CLI help listing `infer` and `visualize` subcommands.
 cd /workspace
 git clone https://github.com/graphdeco-inria/gaussian-splatting.git
 cd gaussian-splatting
-git submodule update --init --recursive                                                                                                                                      
-pip install --no-build-isolation submodules/diff-gaussian-rasterization 
+git submodule update --init --recursive
+```
+
+> **Note:** The diff-gaussian-rasterization submodule has a missing `#include <cstdint>` that causes a build failure with CUDA 12.8. Fix it before building:
+> ```bash
+> sed -i '1i #include <cstdint>' submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h
+> ```
+
+Then build:
+
+```bash
+pip install --no-build-isolation submodules/diff-gaussian-rasterization
 pip install --no-build-isolation submodules/simple-knn
 cd /workspace/vipe-gaussian-splatting-demo
 ```
@@ -134,10 +150,10 @@ Verify:
 python -c "from diff_gaussian_rasterization import GaussianRasterizer; print('3DGS OK')"
 ```
 
-### 1.8 Install gdown (for dataset download)
+### 1.8 Install Additional Utilities
 
 ```bash
-pip install gdown
+pip install gdown pillow
 ```
 
 ### 1.9 Sanity Check
@@ -157,51 +173,41 @@ At this point the environment is ready. Everything from here on assumes you are 
 
 ## Step 2: Dataset Preparation
 
-The dataset is a folder of photos (frames extracted from a video) hosted on Google Drive.
+The dataset is a folder of 126 DJI drone photos hosted on Google Drive.
 
 ### 2.1 Download the Dataset
-
-```bash
-bash scripts/download_dataset.sh
-```
-
-This uses `gdown` to pull the entire Google Drive folder into `data/scene/`. You can also do it manually:
 
 ```bash
 mkdir -p data/scene
 gdown --folder "https://drive.google.com/drive/folders/1wPpU0irWLunZCCKR5TSk_bhofioQQ8eV" -O data/scene --remaining-ok
 ```
 
-> **If gdown fails with a quota or auth error:** Google Drive sometimes rate-limits public folder downloads. In that case, download the folder manually through your browser, upload it to the RunPod instance via the file manager, and place the images in `data/scene/`.
+> **If gdown fails with a quota or auth error:** Google Drive rate-limits public folder downloads. In that case, download the folder manually through your browser and upload the images to the RunPod instance via the Jupyter file manager (pod dashboard → Connect → Jupyter). Place the images in `data/scene/`.
 
 ### 2.2 Verify the Dataset
 
 ```bash
-ls data/scene/ | head -10
+ls data/scene/ | head -5
 ls data/scene/ | wc -l
 ```
 
-You should see a set of image files (`.jpg` / `.png`). The exact count depends on the dataset — note the number, it will be useful later when setting VIPE's `frame_end` parameter.
+Expected: 126 JPEG files named `dji_20250111171148_0001_v.jpg` through `dji_20250111171253_0126_v.jpg`.
 
 ### 2.3 Expected Directory Structure
-
-After this step, your project should look like:
 
 ```
 vipe-gaussian-splatting-demo/
 ├── data/
 │   └── scene/
-│       ├── frame_001.jpg   (or whatever the naming is)
-│       ├── frame_002.jpg
+│       ├── dji_20250111171148_0001_v.jpg
+│       ├── dji_20250111171149_0002_v.jpg
 │       ├── ...
-│       └── frame_N.jpg
+│       └── dji_20250111171253_0126_v.jpg
 ├── vipe/                   (submodule)
-├── scripts/
-│   └── download_dataset.sh
 └── ...
 ```
 
-VIPE's `FrameDirStream` picks up all image files (jpg, jpeg, png, bmp, tiff) from the directory and sorts them by filename. No renaming or reformatting is needed — as long as the filenames sort into the correct frame order, VIPE will process them as a video sequence.
+VIPE's `FrameDirStream` picks up all image files from the directory and sorts them by filename. No renaming or reformatting is needed — as long as the filenames sort into the correct frame order, VIPE will process them as a video sequence.
 
 ---
 
@@ -213,7 +219,7 @@ VIPE takes our directory of 126 frames and produces camera poses, intrinsics, an
 
 ### 3.1 Downscale Images (Important)
 
-The original DJI photos are 4000x3000 (12 MP each). At 126 frames, VIPE will cache them all in memory and exceed system RAM. I downscaled to 2000x1500 first:
+The original DJI photos are 4000x3000 (12 MP each). At 126 frames, VIPE caches them all in memory and can exhaust system RAM. I downscaled to 2000x1500 first — the quality difference is negligible for Gaussian Splatting, but memory usage drops by 75%.
 
 ```bash
 cd /workspace/vipe-gaussian-splatting-demo
@@ -237,11 +243,25 @@ print(f'Done. {len(files)} images resized to 2000x1500 in {dst}')
 "
 ```
 
-2000x1500 is still plenty of detail for Gaussian Splatting — the quality difference is negligible, but memory usage drops by 75%.
+### 3.2 Pre-download AOT Model Weights
 
-### 3.2 Run VIPE on the Dataset
+VIPE downloads several model checkpoints on first run. One of them (the AOT tracker) is hosted on Google Drive and may fail due to rate limits. To avoid this, download it manually beforehand:
+
+1. Download from your browser: https://drive.google.com/file/d/1QoChMkTVxdYZ_eBlZhK2acq9KMQZccPJ/view
+2. Upload `R50_DeAOTL_PRE_YTB_DAV.pth` to the pod via Jupyter file manager
+3. Move it into place:
 
 ```bash
+mkdir -p /root/.cache/torch/hub/aot
+mv /workspace/R50_DeAOTL_PRE_YTB_DAV.pth /root/.cache/torch/hub/aot/
+```
+
+The file should be ~470 MB. If it's only a few KB, the download was incomplete — retry.
+
+### 3.3 Run VIPE on the Dataset
+
+```bash
+cd /workspace/vipe-gaussian-splatting-demo
 vipe infer --image-dir data/scene_resized --output results/vipe_output --pipeline default
 ```
 
@@ -249,14 +269,14 @@ vipe infer --image-dir data/scene_resized --output results/vipe_output --pipelin
 - `--output results/vipe_output` — where VIPE writes poses, depth, intrinsics
 - `--pipeline default` — standard pinhole camera pipeline, appropriate for DJI drone footage
 
-VIPE goes through several stages: frame caching → camera calibration (GeoCalib) → SLAM pass 1 → SLAM pass 2 → depth estimation (Video-Depth-Anything, Depth-Anything-V2, PriorDA) → depth alignment. On an A40 with 126 frames this took about 5 minutes total.
+VIPE goes through several stages: frame caching → camera calibration (GeoCalib) → SLAM pass 1 → SLAM pass 2 → depth estimation (Video-Depth-Anything, Depth-Anything-V2, PriorDA) → depth alignment. On an A40 with 126 resized frames this took about 5 minutes total.
 
 > **If you run out of VRAM:** try the `no_vda` pipeline which skips the memory-hungry video-depth-anything model:
 > ```bash
 > vipe infer --image-dir data/scene_resized --output results/vipe_output --pipeline no_vda
 > ```
 
-### 3.3 Verify VIPE Output
+### 3.4 Verify VIPE Output
 
 ```bash
 ls results/vipe_output/
@@ -265,9 +285,9 @@ ls results/vipe_output/
 You should see these directories, each containing a `scene_resized.*` file:
 
 ```
-depth/       — dense depth maps (scene_resized.bin)
+depth/       — dense depth maps
 intrinsics/  — camera calibration (scene_resized.npz)
-mask/        — segmentation masks (scene_resized.bin)
+mask/        — segmentation masks
 pose/        — camera-to-world matrices (scene_resized.npz)
 rgb/         — input frames archived as video (scene_resized.mp4)
 ```
@@ -294,24 +314,27 @@ This outputs to `results/vipe_output_colmap/scene_resized/` and creates:
 - `points3D.txt` — 1.49 million 3D points unprojected from the depth maps
 - `images/` — extracted frames as individual JPGs
 
-### 4.2 Verify
+### 4.2 Restructure for 3DGS
+
+The 3DGS training script expects COLMAP files inside a `sparse/0/` subfolder. It also resolves image paths relative to the `images/` directory, so we need to strip the `images/` prefix from `images.txt`:
 
 ```bash
-ls results/vipe_output_colmap/scene_resized/
-ls results/vipe_output_colmap/scene_resized/images/ | wc -l
-```
-
-You should see `cameras.txt`, `images.txt`, `points3D.txt`, and an `images/` folder with 126 frames.
-
-### 4.3 Restructure for 3DGS
-
-The 3DGS training script expects a specific directory layout with COLMAP files inside a `sparse/0/` subfolder:
-
-```bash
+# Move COLMAP files into the expected directory structure
 mkdir -p results/vipe_output_colmap/scene_resized/sparse/0
 mv results/vipe_output_colmap/scene_resized/cameras.txt results/vipe_output_colmap/scene_resized/sparse/0/
 mv results/vipe_output_colmap/scene_resized/images.txt results/vipe_output_colmap/scene_resized/sparse/0/
 mv results/vipe_output_colmap/scene_resized/points3D.txt results/vipe_output_colmap/scene_resized/sparse/0/
+
+# Fix image paths — vipe_to_colmap writes "images/frame_000000.jpg" but 3DGS
+# already prepends the images/ directory, resulting in a double "images/images/" path
+sed -i 's|images/frame_|frame_|g' results/vipe_output_colmap/scene_resized/sparse/0/images.txt
+```
+
+### 4.3 Verify
+
+```bash
+ls results/vipe_output_colmap/scene_resized/images/ | wc -l
+head -5 results/vipe_output_colmap/scene_resized/sparse/0/images.txt
 ```
 
 Final structure:
@@ -321,7 +344,7 @@ results/vipe_output_colmap/scene_resized/
 ├── images/
 │   ├── frame_000000.jpg
 │   ├── frame_000001.jpg
-│   └── ...
+│   └── ... (126 frames)
 └── sparse/
     └── 0/
         ├── cameras.txt
@@ -351,13 +374,14 @@ python train.py \
 - `-m` — where to save the trained model
 - `--iterations 7000` — number of training iterations (7k is a good balance of quality and speed; the default 30k takes much longer)
 
-Training will print loss values as it goes. On an A40 this should run without memory issues.
+Training will print loss values as it goes. On an A40 with 126 frames and 1.49M initial points, this took about 11 minutes. Final metrics at iteration 7000: **L1 = 0.069, PSNR = 19.73 dB**.
+
+> Note: 3DGS will auto-downscale images larger than 1.6K pixels wide. This is expected behavior and doesn't affect quality significantly.
 
 ### 5.2 Verify Training Output
 
 ```bash
-ls /workspace/vipe-gaussian-splatting-demo/results/gs_model/
-ls /workspace/vipe-gaussian-splatting-demo/results/gs_model/point_cloud/
+ls /workspace/vipe-gaussian-splatting-demo/results/gs_model/point_cloud/iteration_7000/
 ```
 
 You should see:
@@ -371,8 +395,82 @@ You should see:
 
 ## Step 6: Render Demo Video
 
-> TODO
+The 3DGS repo includes a `render.py` script that renders the trained model from the training camera viewpoints. We then stitch the rendered frames into a video.
+
+### 6.1 Render from Training Cameras
+
+```bash
+cd /workspace/gaussian-splatting
+python render.py \
+    -s /workspace/vipe-gaussian-splatting-demo/results/vipe_output_colmap/scene_resized \
+    -m /workspace/vipe-gaussian-splatting-demo/results/gs_model \
+    --iteration 7000
+```
+
+This renders every training camera view through the trained Gaussian Splatting model. The rendered images follow the original drone trajectory, showing the 3D reconstruction from each camera viewpoint. Output goes to `results/gs_model/train/ours_7000/renders/`.
+
+### 6.2 Verify Rendered Frames
+
+```bash
+ls /workspace/vipe-gaussian-splatting-demo/results/gs_model/train/ours_7000/renders/ | wc -l
+```
+
+You should see 126 rendered PNG images.
+
+### 6.3 Create Demo Video
+
+Stitch the rendered frames into an MP4 video:
+
+```bash
+cd /workspace/vipe-gaussian-splatting-demo
+python -c "
+from pathlib import Path
+import imageio
+
+frames_dir = Path('results/gs_model/train/ours_7000/renders')
+frames = sorted(frames_dir.glob('*.png'))
+print(f'Found {len(frames)} frames')
+
+writer = imageio.get_writer('results/demo_video.mp4', fps=10, codec='libx264', quality=8)
+for i, f in enumerate(frames):
+    writer.append_data(imageio.imread(f))
+    if (i+1) % 20 == 0:
+        print(f'Written {i+1}/{len(frames)}')
+writer.close()
+print('Done: results/demo_video.mp4')
+"
+```
+
+> We use `imageio` (already installed as a VIPE dependency) instead of `ffmpeg` directly, since `ffmpeg` is not pre-installed on the RunPod template and installing it via conda requires accepting additional TOS.
+
+### 6.4 Verify
+
+```bash
+ls -lh results/demo_video.mp4
+```
+
+The output `demo_video.mp4` is the final deliverable — a rendered fly-through of the Gaussian Splatting reconstruction following the original drone camera trajectory.
+
+---
 
 ## Results
 
-> TODO
+- **GPU**: NVIDIA A40 (48 GB VRAM)
+- **Dataset**: 126 DJI drone images (downscaled from 4000x3000 to 2000x1500)
+- **VIPE output**: Camera poses, intrinsics, dense depth maps for all 126 frames
+- **COLMAP conversion**: 1,491,222 3D points unprojected from depth
+- **3DGS training**: 7000 iterations, final L1 = 0.069, PSNR = 19.73 dB
+- **Demo video**: `results/demo_video.mp4`
+
+## Troubleshooting
+
+Issues I encountered during setup and how I resolved them:
+
+| Issue | Cause | Fix |
+|-------|-------|-----|
+| `conda: command not found` | RunPod PyTorch template doesn't include conda | Install Miniconda to `/workspace/miniconda` (Step 1.3) |
+| `ModuleNotFoundError: No module named 'torch'` when building 3DGS | pip creates isolated build env without torch | Use `pip install --no-build-isolation` |
+| `namespace "std" has no member "uintptr_t"` building diff-gaussian-rasterization | Missing `<cstdint>` include, CUDA 12.8 doesn't pull it implicitly | `sed -i '1i #include <cstdint>' cuda_rasterizer/rasterizer_impl.h` |
+| gdown fails downloading model weights or dataset | Google Drive rate-limits public downloads | Download manually in browser, upload via Jupyter file manager |
+| VIPE crashes with OOM on full-res images | 126 frames at 12 MP each exhausts system RAM | Downscale to 2000x1500 before running VIPE |
+| 3DGS `FileNotFoundError: images/images/frame_*.jpg` | `images.txt` contains `images/` prefix, 3DGS prepends it again | `sed -i 's\|images/frame_\|frame_\|g' sparse/0/images.txt` |
